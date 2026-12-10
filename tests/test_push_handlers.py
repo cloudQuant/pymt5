@@ -27,7 +27,11 @@ from pymt5.constants import (
 from pymt5.protocol import SeriesCodec, get_series_size
 from pymt5.schemas import (
     ACCOUNT_WEB_MAIN_SCHEMA,
+    DEAL_FIELD_NAMES,
+    DEAL_SCHEMA,
+    ORDER_FIELD_NAMES,
     ORDER_SCHEMA,
+    POSITION_FIELD_NAMES,
     POSITION_SCHEMA,
     SYMBOL_DETAILS_SCHEMA,
     TRADE_RESULT_PUSH_SCHEMA,
@@ -198,6 +202,93 @@ def _build_trade_result_push_body() -> bytes:
     resp_data = SeriesCodec.serialize(resp_fields)
 
     return action_data + resp_data
+
+
+def _build_record_body(schema: list[dict[str, int]], field_names: list[str], values: dict) -> bytes:
+    """Serialize one legacy ORDER/DEAL/POSITION record with known values."""
+    fields = []
+    for name, field in zip(field_names, schema):
+        entry = dict(field)
+        entry["propValue"] = values.get(name, 0.0 if field["propType"] == PROP_F64 else 0)
+        fields.append(entry)
+    return SeriesCodec.serialize(fields)
+
+
+def _build_trade_update_6380_type0_body(*, executed: bool) -> bytes:
+    """Build a build-6380 type=0 trade update body.
+
+    Synthetic values in the ranges seen in captured build-6380 frames:
+    order 123456789, volume 1000000 (0.01 lot wire scale), comment tag
+    ``cap123b``. Echo frames carry one order block; executed frames
+    carry two blocks (12-byte headers plus legacy-sized ORDER records).
+    """
+    order_values = {
+        "trade_order": 123456789,
+        "trade_symbol": "XAUUSD",
+        "time_setup": 1796951014,
+        "price_current": 3690.5,
+        "price_sl": 3680.0,
+        "price_tp": 3700.0,
+        "volume_initial": 1000000,
+        "volume_current": 1000000,
+        "comment": "cap123b",
+        "contract_size": 100.0,
+        "digits": 2,
+        "digits_currency": 2,
+    }
+    order = _build_record_body(ORDER_SCHEMA, ORDER_FIELD_NAMES, order_values)
+    first = struct.pack("<III", 0, 12345, 0 if not executed else 2) + order
+    if not executed:
+        return first
+    final_values = {**order_values, "order_state": 4, "time_done": 1796951015}
+    final_order = _build_record_body(ORDER_SCHEMA, ORDER_FIELD_NAMES, final_values)
+    return first + struct.pack("<III", 1, 6789, 0) + final_order
+
+
+def _build_trade_update_6380_type2_body() -> bytes:
+    """Build a build-6380 type=2 trade update body (760 bytes observed).
+
+    Layout: 12-byte header + DEAL + POSITION + 6xF64 account tail whose
+    first field is the balance. Synthetic values in captured ranges.
+    """
+    header = struct.pack("<III", 2, 12345, 0)
+    base_values = {
+        "time_create": 1796951015,
+        "trade_symbol": "XAUUSD",
+        "price_open": 3690.5,
+        "price_close": 3690.25,
+        "sl": 3680.0,
+        "tp": 3700.0,
+        "trade_volume": 1000000,
+        "contract_size": 100.0,
+        "digits": 2,
+    }
+    deal = _build_record_body(
+        DEAL_SCHEMA,
+        DEAL_FIELD_NAMES,
+        {
+            **base_values,
+            "deal": 297000001,
+            "trade_order": 123456789,
+            "profit": 1.51,
+            "position_id": 123456789,
+            "comment": "cap123c",
+        },
+    )
+    position = _build_record_body(
+        POSITION_SCHEMA,
+        POSITION_FIELD_NAMES,
+        {
+            **base_values,
+            "position_id": 123456789,
+            "time_update": 1796951015,
+            "profit": -0.25,
+            "comment": "cap123b",
+        },
+    )
+    tail_fields = [{"propType": PROP_F64, "propValue": v} for v in (9996.16, 0.0, 0.0, 0.0, 1.51, 0.0)]
+    tail = SeriesCodec.serialize(tail_fields)
+    return header + deal + position + tail
 
 
 # ---------------------------------------------------------------------------
@@ -957,6 +1048,152 @@ class TestOnTradeResult:
         callback.assert_called_once_with({})
 
 
+class TestOnTradeTransaction6380:
+    """Build 6380 cmd=10 framing: 12-byte header plus legacy-sized records."""
+
+    def _handler_for(self, callback: MagicMock):
+        client = MockClient()
+        client.transport.server_build = 6380
+        client.on_trade_transaction(callback)
+        return client.transport.on.call_args[0][1]
+
+    def test_type0_echo_single_order_block(self) -> None:
+        callback = MagicMock()
+        handler = self._handler_for(callback)
+
+        body = _build_trade_update_6380_type0_body(executed=False)
+        assert len(body) == 368  # observed build-6380 echo frame size
+        result = CommandResult(command=CMD_TRADE_UPDATE_PUSH, code=0, body=body)
+        handler(result)
+
+        callback.assert_called_once()
+        data = callback.call_args[0][0]
+        assert data["update_type"] == 0
+        assert data["wire_field_1"] == 12345
+        assert data["wire_field_2"] == 0
+        assert len(data["orders"]) == 1
+        order = data["order"]
+        assert order["trade_order"] == 123456789
+        assert order["trade_symbol"] == "XAUUSD"
+        assert order["price_sl"] == 3680.0
+        assert order["comment"] == "cap123b"
+
+    def test_type0_executed_two_order_blocks(self) -> None:
+        callback = MagicMock()
+        handler = self._handler_for(callback)
+
+        body = _build_trade_update_6380_type0_body(executed=True)
+        assert len(body) == 736  # observed build-6380 executed frame size
+        result = CommandResult(command=CMD_TRADE_UPDATE_PUSH, code=0, body=body)
+        handler(result)
+
+        callback.assert_called_once()
+        data = callback.call_args[0][0]
+        assert data["wire_field_1"] == 12345
+        assert data["wire_field_2"] == 2
+        assert len(data["orders"]) == 2
+        assert data["orders"][0]["order_state"] == 0
+        assert data["order"]["order_state"] == 4
+        assert data["order"]["time_done"] == 1796951015
+
+    def test_type2_deal_position_and_balance_tail(self) -> None:
+        callback = MagicMock()
+        handler = self._handler_for(callback)
+
+        body = _build_trade_update_6380_type2_body()
+        assert len(body) == 760  # observed build-6380 type=2 frame size
+        result = CommandResult(command=CMD_TRADE_UPDATE_PUSH, code=0, body=body)
+        handler(result)
+
+        callback.assert_called_once()
+        data = callback.call_args[0][0]
+        assert data["update_type"] == 2
+        assert data["deals"][0]["deal"] == 297000001
+        assert data["deals"][0]["trade_order"] == 123456789
+        assert data["deals"][0]["price_open"] == 3690.5
+        assert data["deals"][0]["comment"] == "cap123c"
+        assert data["positions"][0]["position_id"] == 123456789
+        assert data["positions"][0]["profit"] == -0.25
+        assert data["positions"][0]["comment"] == "cap123b"
+        assert data["balance_info"]["balance"] == 9996.16
+        assert data["balance_info"]["wire_field_4"] == 1.51
+
+    def test_truncated_6380_body_no_callback(self) -> None:
+        callback = MagicMock()
+        handler = self._handler_for(callback)
+
+        body = struct.pack("<III", 0, 12345, 0)
+        result = CommandResult(command=CMD_TRADE_UPDATE_PUSH, code=0, body=body)
+        handler(result)
+
+        callback.assert_not_called()
+
+    def test_type0_trailing_partial_block_no_callback(self) -> None:
+        callback = MagicMock()
+        handler = self._handler_for(callback)
+
+        body = _build_trade_update_6380_type0_body(executed=False) + b"\x00" * 100
+        result = CommandResult(command=CMD_TRADE_UPDATE_PUSH, code=0, body=body)
+        handler(result)
+
+        callback.assert_not_called()
+
+    def test_type2_misaligned_lengths_no_callback(self) -> None:
+        full = _build_trade_update_6380_type2_body()
+        for body in (full[:700], full[:712], full + b"\x00"):
+            callback = MagicMock()
+            handler = self._handler_for(callback)
+            result = CommandResult(command=CMD_TRADE_UPDATE_PUSH, code=0, body=body)
+            handler(result)
+            callback.assert_not_called()
+
+    def test_type2_multiple_positions(self) -> None:
+        callback = MagicMock()
+        handler = self._handler_for(callback)
+
+        full = _build_trade_update_6380_type2_body()
+        body = full[:712] + full[368:712] + full[712:]
+        assert len(body) == 1104
+        result = CommandResult(command=CMD_TRADE_UPDATE_PUSH, code=0, body=body)
+        handler(result)
+
+        callback.assert_called_once()
+        data = callback.call_args[0][0]
+        assert len(data["positions"]) == 2
+        assert data["positions"][0]["position_id"] == 123456789
+        assert data["positions"][1]["position_id"] == 123456789
+        assert data["balance_info"]["balance"] == 9996.16
+
+    def test_unknown_update_type_header_only(self) -> None:
+        callback = MagicMock()
+        handler = self._handler_for(callback)
+
+        body = struct.pack("<III", 9, 12345, 7) + b"\x00" * 50
+        result = CommandResult(command=CMD_TRADE_UPDATE_PUSH, code=0, body=body)
+        handler(result)
+
+        callback.assert_called_once()
+        data = callback.call_args[0][0]
+        assert data == {"update_type": 9, "wire_field_1": 12345, "wire_field_2": 7}
+
+    def test_legacy_path_when_build_is_not_6380(self) -> None:
+        client = MockClient()
+        callback = MagicMock()
+        client.on_trade_transaction(callback)
+        handler = client.transport.on.call_args[0][1]
+
+        body = _build_trade_update_6380_type0_body(executed=False)
+        result = CommandResult(command=CMD_TRADE_UPDATE_PUSH, code=0, body=body)
+        handler(result)
+
+        callback.assert_called_once()
+        data = callback.call_args[0][0]
+        # Legacy parser reads the 6380 header as its transaction header.
+        assert data["flag_mask"] == 12345
+        assert data["transaction_type"] == 123456789
+        assert "orders" not in data
+
+
 # ---------------------------------------------------------------------------
 # on_trade_transaction
 # ---------------------------------------------------------------------------
@@ -1136,7 +1373,6 @@ class TestCacheTickPush:
         assert 2 in client._tick_cache_by_id
         assert "EURUSD" in client._tick_cache_by_name
         assert "GBPUSD" in client._tick_cache_by_name
-
 
     def test_eviction_stops_when_access_order_is_inconsistent(self) -> None:
         client = MockClient()

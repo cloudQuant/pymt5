@@ -33,7 +33,13 @@ Choose the callback interface
      - ``on_trade_transaction()``
      - A transaction dictionary with ``update_type``; type 2 contains balance
        information, deals, and positions, while other types describe an order
-       transaction. A real unsolicited trade push has not been verified.
+       transaction. Build 6380 servers use a dedicated framing (12-byte
+       header plus legacy-sized ORDER/DEAL/POSITION records), selected
+       automatically by server build and verified against real demo
+       frames; other builds remain unverified. On build 6380, type 0 callbacks
+        expose ``orders``/``order`` (no ``flag_mask``/``transaction_type`` keys)
+        and type 2 ``balance_info`` exposes ``balance`` plus
+        ``wire_field_1``..``wire_field_5`` (no equity/margin keys).
    * - 14
      - ``on_account_update()``
      - An account dictionary containing balance/equity/margin fields.
@@ -203,7 +209,7 @@ Account, transaction, and result events
        if data.get("update_type") == 2:
            print("balance frame", data.get("balance_info"))
        else:
-           print("order transaction", data.get("transaction_type"))
+           print("order transaction", data.get("order", data.get("transaction_type")))
 
    client.on_trade_transaction(show_transaction)
    client.on_trade_result(
@@ -211,8 +217,9 @@ Account, transaction, and result events
    )
 
 These callbacks are observations, not a durable transaction journal. Cmd=10 is
-listened to by the build 6320 Web Terminal, but a real trade push has not been
-verified. A cmd=19 result or a retcode alone does not prove final execution;
+listened to by the build 6320 Web Terminal; a real trade push has
+been verified only on build 6380 (dedicated framing in the table above),
+so treat other builds as unverified. A cmd=19 result or a retcode alone does not prove final execution;
 read positions, orders, and deals before making a trading decision, and never
 blindly retry a timed-out or cancelled trade. See :doc:`trading`.
 

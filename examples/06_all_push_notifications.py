@@ -21,7 +21,7 @@ import os
 os.environ.setdefault("NO_PROXY", "*")
 os.environ.setdefault("no_proxy", "*")
 
-from pymt5 import MT5WebClient, AuthenticationError, MT5ConnectionError, PyMT5Error
+from pymt5 import AuthenticationError, MT5ConnectionError, MT5WebClient, PyMT5Error
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("example06")
@@ -71,10 +71,15 @@ async def main():
                 bi = data.get("balance_info", {})
                 log.info(f"  [TRANSACTION #{n}] Balance update: balance={bi.get('balance', 0):.2f}")
             else:
-                txn_type = data.get("transaction_type", -1)
-                names = {0: "ADD", 1: "UPDATE", 2: "DELETE"}
-                log.info(f"  [TRANSACTION #{n}] type={names.get(txn_type, txn_type)} "
-                         f"flag_mask={data.get('flag_mask')}")
+                order = data.get("order")
+                if order is not None:
+                    log.info(f"  [TRANSACTION #{n}] order={order.get('trade_order')} "
+                             f"comment={order.get('comment')!r}")
+                else:
+                    txn_type = data.get("transaction_type", -1)
+                    names = {0: "ADD", 1: "UPDATE", 2: "DELETE"}
+                    log.info(f"  [TRANSACTION #{n}] type={names.get(txn_type, txn_type)} "
+                             f"flag_mask={data.get('flag_mask')}")
 
         client.on_trade_transaction(on_transaction)
 

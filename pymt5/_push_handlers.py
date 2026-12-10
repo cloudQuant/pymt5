@@ -148,6 +148,82 @@ def _parse_trade_result_payload(body: bytes) -> dict[str, Any]:
     return data
 
 
+_TRADE_UPDATE_6380_HEADER_SIZE = 12
+# Build 6380 type=2 trailing account tail: only the first field (balance)
+# is verified; the rest were zero in samples except wire_field_4, which
+# carried the appended deal's profit on a close frame.
+_TRADE_UPDATE_6380_TAIL_FIELD_NAMES = [
+    "balance",
+    "wire_field_1",
+    "wire_field_2",
+    "wire_field_3",
+    "wire_field_4",
+    "wire_field_5",
+]
+
+
+def _parse_trade_transaction_6380(body: bytes) -> dict[str, Any] | None:
+    """Parse a build-6380 ``cmd=10`` trade transaction push body.
+
+    Layout (AMarkets demo, Dec 2026): 12-byte header, then legacy-sized
+    records. Type 0: ``[header][ORDER]`` blocks. Type 2: DEAL +
+    POSITION(s) + trailing 6xF64 tail. Returns ``None`` when truncated
+    or not exactly tiled.
+    """
+    if len(body) < _TRADE_UPDATE_6380_HEADER_SIZE:
+        logger.error("trade transaction 6380 parse error: truncated header")
+        return None
+    update_type, wire_field_1, wire_field_2 = struct.unpack_from("<III", body, 0)
+    data: dict[str, Any] = {
+        "update_type": update_type,
+        "wire_field_1": wire_field_1,
+        "wire_field_2": wire_field_2,
+    }
+    if update_type == 0:
+        block_size = _TRADE_UPDATE_6380_HEADER_SIZE + get_series_size(ORDER_SCHEMA)
+        orders: list[dict[str, Any]] = []
+        offset = 0
+        while offset + block_size <= len(body):
+            vals = SeriesCodec.parse_at(body, ORDER_SCHEMA, offset + _TRADE_UPDATE_6380_HEADER_SIZE)
+            orders.append(dict(zip(ORDER_FIELD_NAMES, vals)))
+            offset += block_size
+        if not orders:
+            logger.error("trade transaction 6380 parse error: truncated order payload")
+            return None
+        if offset != len(body):
+            logger.error("trade transaction 6380 parse error: trailing partial block")
+            return None
+        data["orders"] = orders
+        data["order"] = orders[-1]
+        return data
+    if update_type == 2:
+        deal_size = get_series_size(DEAL_SCHEMA)
+        pos_size = get_series_size(POSITION_SCHEMA)
+        tail_size = get_series_size(TRADE_UPDATE_BALANCE_SCHEMA)
+        min_len = _TRADE_UPDATE_6380_HEADER_SIZE + deal_size + tail_size
+        if len(body) < min_len or (len(body) - min_len) % pos_size:
+            logger.error("trade transaction 6380 parse error: truncated type=2 payload")
+            return None
+        deal_vals = SeriesCodec.parse_at(body, DEAL_SCHEMA, _TRADE_UPDATE_6380_HEADER_SIZE)
+        data["deals"] = [dict(zip(DEAL_FIELD_NAMES, deal_vals))]
+        positions: list[dict[str, Any]] = []
+        offset = _TRADE_UPDATE_6380_HEADER_SIZE + deal_size
+        while offset + pos_size <= len(body) - tail_size:
+            vals = SeriesCodec.parse_at(body, POSITION_SCHEMA, offset)
+            positions.append(dict(zip(POSITION_FIELD_NAMES, vals)))
+            offset += pos_size
+        data["positions"] = positions
+        tail_vals = SeriesCodec.parse_at(body, TRADE_UPDATE_BALANCE_SCHEMA, len(body) - tail_size)
+        data["balance_info"] = dict(zip(_TRADE_UPDATE_6380_TAIL_FIELD_NAMES, tail_vals))
+        return data
+    logger.warning(
+        "unknown cmd=10 update_type %d on build 6380 (len=%d); returning header only",
+        update_type,
+        len(body),
+    )
+    return data
+
+
 def _parse_orders_after_positions(body: bytes) -> RecordList:
     """Parse the orders section that follows positions in a ``cmd=4`` frame."""
     pos_size = get_series_size(POSITION_SCHEMA)
@@ -398,15 +474,23 @@ class _PushHandlersMixin:
     def on_trade_transaction(self, callback: Callable[[Record], Awaitable[None] | None]) -> Callable:
         """Register callback for cmd=10 trade transaction frames.
 
-        Build 6320 Web Terminal listens for trade state changes on cmd=10;
-        a real trade push has not been verified. The parser supports:
+        Build 6320 Web Terminal listens for trade state changes on cmd=10.
+        Build 6380 servers use a dedicated framing (12-byte header plus
+        legacy-sized ORDER/DEAL/POSITION records), selected automatically
+        by server build; this layout was verified against real demo
+        execution frames. The legacy parser supports:
         - type=2: Balance update with deals and positions arrays
         - type!=2: Order transaction (add/update/delete)
 
         Callback receives a dict with:
         - 'update_type': 2 for balance update, other for transaction
-        - For balance updates: 'balance_info', 'deals', 'positions'
+        - For balance updates: 'balance_info', 'deals', 'positions' (on
+          build 6380, 'balance_info' keys are 'balance' plus
+          'wire_field_1'..'wire_field_5'; legacy equity/margin keys absent)
         - For transactions: 'flag_mask', 'transaction_id', 'transaction_type', 'order'
+          (legacy builds) or 'orders', 'order' (build 6380; legacy
+          flag_mask/transaction_id/transaction_type keys absent)
+        - Unknown update types on build 6380: header fields only
         """
 
         def _handler(result: CommandResult) -> Awaitable[None] | None:
@@ -414,6 +498,16 @@ class _PushHandlersMixin:
                 body = result.body
                 if len(body) < 4:
                     return None
+                if self.transport.server_build == 6380:
+                    parsed = _parse_trade_transaction_6380(body)
+                    if parsed is None:
+                        return None
+                    return callback(parsed)
+                if isinstance(self.transport.server_build, int) and self.transport.server_build > 6380:
+                    logger.warning(
+                        "unmodeled server_build %d for cmd=10; using legacy layout",
+                        self.transport.server_build,
+                    )
                 update_type = struct.unpack_from("<I", body, 0)[0]
                 data: dict[str, Any] = {"update_type": update_type}
                 if update_type == 2:
