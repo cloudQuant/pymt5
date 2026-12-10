@@ -44,6 +44,8 @@ Choose the callback interface
      - ``on_trade_result()``
      - An asynchronous trade-result dictionary with a nested ``result`` when
        the response is large enough. It does not replace reconciliation.
+        Build 6380 servers use the dedicated ``*_6380`` layouts, selected
+        by server build (legacy layout when the build is unknown).
    * - 23
      - ``on_book_update()``
      - A list of depth-of-market records after book subscription.
