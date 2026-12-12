@@ -44,8 +44,12 @@ from pymt5.schemas import (
     SYMBOL_DETAILS_6320_SCHEMA,
     SYMBOL_DETAILS_FIELD_NAMES,
     SYMBOL_DETAILS_SCHEMA,
+    TRADE_RESULT_PUSH_6380_FIELD_NAMES,
+    TRADE_RESULT_PUSH_6380_SCHEMA,
     TRADE_RESULT_PUSH_FIELD_NAMES,
     TRADE_RESULT_PUSH_SCHEMA,
+    TRADE_RESULT_RESPONSE_6380_FIELD_NAMES,
+    TRADE_RESULT_RESPONSE_6380_SCHEMA,
     TRADE_RESULT_RESPONSE_FIELD_NAMES,
     TRADE_RESULT_RESPONSE_SCHEMA,
     TRADE_TRANSACTION_FIELD_NAMES,
@@ -134,17 +138,28 @@ def _parse_optional_counted_segment(
     return records, offset + 4 + count * record_size
 
 
-def _parse_trade_result_payload(body: bytes) -> dict[str, Any]:
-    """Parse action and optional response sections from a ``cmd=19`` push body."""
-    action_size = get_series_size(TRADE_RESULT_PUSH_SCHEMA)
-    resp_size = get_series_size(TRADE_RESULT_RESPONSE_SCHEMA)
+def _parse_trade_result_payload(body: bytes, server_build: int = 0) -> dict[str, Any]:
+    """Parse action and optional response sections from a ``cmd=19`` push body.
+
+    Build 6380 servers use the ``*_6380`` layouts; every other build uses
+    the legacy layouts extracted from the older Web Terminal bundle.
+    """
+    is_6380 = server_build == 6380
+    if isinstance(server_build, int) and server_build > 6380:
+        logger.warning("unmodeled server_build %d for cmd=19; using legacy layout", server_build)
+    push_schema = TRADE_RESULT_PUSH_6380_SCHEMA if is_6380 else TRADE_RESULT_PUSH_SCHEMA
+    push_names = TRADE_RESULT_PUSH_6380_FIELD_NAMES if is_6380 else TRADE_RESULT_PUSH_FIELD_NAMES
+    resp_schema = TRADE_RESULT_RESPONSE_6380_SCHEMA if is_6380 else TRADE_RESULT_RESPONSE_SCHEMA
+    resp_names = TRADE_RESULT_RESPONSE_6380_FIELD_NAMES if is_6380 else TRADE_RESULT_RESPONSE_FIELD_NAMES
+    action_size = get_series_size(push_schema)
+    resp_size = get_series_size(resp_schema)
     data: dict[str, Any] = {}
     if len(body) >= action_size:
-        vals = SeriesCodec.parse(body, TRADE_RESULT_PUSH_SCHEMA)
-        data.update(zip(TRADE_RESULT_PUSH_FIELD_NAMES, vals))
+        vals = SeriesCodec.parse(body, push_schema)
+        data.update(zip(push_names, vals))
     if len(body) >= action_size + resp_size:
-        resp_vals = SeriesCodec.parse_at(body, TRADE_RESULT_RESPONSE_SCHEMA, action_size)
-        data["result"] = dict(zip(TRADE_RESULT_RESPONSE_FIELD_NAMES, resp_vals))
+        resp_vals = SeriesCodec.parse_at(body, resp_schema, action_size)
+        data["result"] = dict(zip(resp_names, resp_vals))
     return data
 
 
@@ -386,7 +401,7 @@ class _PushHandlersMixin:
 
         def _handler(result: CommandResult) -> Awaitable[None] | None:
             try:
-                data = _parse_trade_result_payload(result.body)
+                data = _parse_trade_result_payload(result.body, server_build=self.transport.server_build)
             except _PARSE_ERRORS as exc:
                 logger.error("trade result push parse error: %s", exc)
                 return None
@@ -535,7 +550,7 @@ class _PushHandlersMixin:
 
         def _handler(result: CommandResult) -> Awaitable[None] | None:
             try:
-                data = _parse_trade_result_payload(result.body)
+                data = _parse_trade_result_payload(result.body, server_build=self.transport.server_build)
                 result_data = data.get("result", {})
                 event = TradeResultEvent(
                     retcode=int(result_data.get("retcode", data.get("action_result_code", 0))),

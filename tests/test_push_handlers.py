@@ -7,7 +7,7 @@ and error-path handling for every push handler method.
 import struct
 from unittest.mock import MagicMock, patch
 
-from pymt5._push_handlers import _PushHandlersMixin
+from pymt5._push_handlers import _parse_trade_result_payload, _PushHandlersMixin
 from pymt5.constants import (
     CMD_ACCOUNT_UPDATE_PUSH,
     CMD_BOOK_PUSH,
@@ -18,19 +18,25 @@ from pymt5.constants import (
     CMD_TICK_PUSH,
     CMD_TRADE_RESULT_PUSH,
     CMD_TRADE_UPDATE_PUSH,
+    PROP_F32,
     PROP_F64,
     PROP_I32,
     PROP_I64,
     PROP_U16,
     PROP_U32,
 )
+from pymt5.events import TradeResultEvent
 from pymt5.protocol import SeriesCodec, get_series_size
 from pymt5.schemas import (
     ACCOUNT_WEB_MAIN_SCHEMA,
     ORDER_SCHEMA,
     POSITION_SCHEMA,
     SYMBOL_DETAILS_SCHEMA,
+    TRADE_RESULT_PUSH_6380_FIELD_NAMES,
+    TRADE_RESULT_PUSH_6380_SCHEMA,
     TRADE_RESULT_PUSH_SCHEMA,
+    TRADE_RESULT_RESPONSE_6380_FIELD_NAMES,
+    TRADE_RESULT_RESPONSE_6380_SCHEMA,
     TRADE_RESULT_RESPONSE_SCHEMA,
 )
 from pymt5.transport import CommandResult
@@ -198,6 +204,77 @@ def _build_trade_result_push_body() -> bytes:
     resp_data = SeriesCodec.serialize(resp_fields)
 
     return action_data + resp_data
+
+
+def _serialize_named(schema: list, field_names: list, values: dict) -> bytes:
+    """Serialize one named record body; float fields default to 0.0, others to 0."""
+    fields = []
+    for name, field in zip(field_names, schema):
+        entry = dict(field)
+        entry["propValue"] = values.get(name, 0.0 if field["propType"] in (PROP_F32, PROP_F64) else 0)
+        fields.append(entry)
+    return SeriesCodec.serialize(fields)
+
+
+def _build_trade_result_push_body_6380() -> bytes:
+    """Build a build-6380 trade result push body with known field values.
+
+    Synthetic values in the ranges seen in captured build-6380 execution
+    frames: retcode 10009, volume 1000000 (0.01 lot wire scale), distinct
+    price/bid/ask so offset swaps cannot pass, and a comment tag
+    ``cap123b`` that the legacy layout would truncate. Only asserted
+    fields carry values.
+    """
+    action_data = _serialize_named(
+        TRADE_RESULT_PUSH_6380_SCHEMA,
+        TRADE_RESULT_PUSH_6380_FIELD_NAMES,
+        {"trade_symbol": "XAUUSD", "comment": "cap123b"},
+    )
+    resp_data = _serialize_named(
+        TRADE_RESULT_RESPONSE_6380_SCHEMA,
+        TRADE_RESULT_RESPONSE_6380_FIELD_NAMES,
+        {
+            "retcode": 10009,
+            "trade_order": 123456789,
+            "volume": 1000000,
+            "price": 3690.5,
+            "bid": 3690.25,
+            "ask": 3691.75,
+            "comment": "done123",
+        },
+    )
+    return action_data + resp_data
+
+
+def _build_trade_result_push_body_6380_golden() -> bytes:
+    """Build a build-6380 body from explicit wire offsets (struct only).
+
+    Independent of the schemas under test: every value is packed at the
+    absolute offset observed in captured build-6380 frames, with
+    distinct values per field so offset swaps cannot pass silently.
+    """
+    body = bytearray(380)
+    struct.pack_into("<I", body, 8, 3)  # trade_action
+    body[12:76] = "XAUUSD".encode("utf-16-le").ljust(64, b"\x00")
+    struct.pack_into("<Q", body, 76, 1000000)  # trade_volume
+    struct.pack_into("<I", body, 84, 2)  # digits
+    struct.pack_into("<Q", body, 88, 111222333)  # action trade_order
+    struct.pack_into("<d", body, 132, 3680.0)  # price_sl
+    struct.pack_into("<d", body, 140, 3700.0)  # price_tp
+    struct.pack_into("<Q", body, 148, 100)  # deviation
+    struct.pack_into("<f", body, 164, 1.5)  # price_bottom slot (4 bytes)
+    body[168:232] = "gold6380".encode("utf-16-le").ljust(64, b"\x00")
+    struct.pack_into("<Q", body, 232, 111222333)  # trade_position
+    struct.pack_into("<Q", body, 240, 424242)  # response wire_field_0
+    struct.pack_into("<I", body, 252, 10009)  # retcode
+    struct.pack_into("<Q", body, 256, 777001)  # response wire_field_2
+    struct.pack_into("<Q", body, 264, 444555666)  # response trade_order
+    struct.pack_into("<Q", body, 272, 1000000)  # volume
+    struct.pack_into("<d", body, 280, 3690.5)  # price
+    struct.pack_into("<d", body, 292, 3690.25)  # bid
+    struct.pack_into("<d", body, 300, 3691.75)  # ask
+    body[308:372] = "done6380".encode("utf-16-le").ljust(64, b"\x00")
+    return bytes(body)
 
 
 # ---------------------------------------------------------------------------
@@ -956,6 +1033,97 @@ class TestOnTradeResult:
 
         callback.assert_called_once_with({})
 
+    def test_build_6380_result_fields_parse(self) -> None:
+        body = _build_trade_result_push_body_6380()
+        # Observed build-6380 execution frames are 380 bytes on the wire.
+        assert len(body) == 380
+
+        data = _parse_trade_result_payload(body, server_build=6380)
+        assert data["trade_symbol"] == "XAUUSD"
+        # Legacy layout starts the comment 4 bytes late and eats "ca".
+        assert data["comment"] == "cap123b"
+        result = data["result"]
+        assert result["retcode"] == 10009
+        assert result["trade_order"] == 123456789
+        assert result["volume"] == 1000000
+        assert result["price"] == 3690.5
+        assert result["bid"] == 3690.25
+        assert result["ask"] == 3691.75
+
+        # The same body under the legacy layout must not yield the retcode.
+        legacy = _parse_trade_result_payload(body, server_build=0)
+        assert legacy["result"]["retcode"] != 10009
+
+    def test_on_trade_result_6380_uses_build_schema(self) -> None:
+        client = MockClient()
+        client.transport.server_build = 6380
+        callback = MagicMock()
+
+        client.on_trade_result(callback)
+        handler = client.transport.on.call_args[0][1]
+
+        body = _build_trade_result_push_body_6380()
+        result = CommandResult(command=CMD_TRADE_RESULT_PUSH, code=0, body=body)
+        handler(result)
+
+        callback.assert_called_once()
+        data = callback.call_args[0][0]
+        assert data["comment"] == "cap123b"
+        assert data["result"]["retcode"] == 10009
+
+    def test_build_6380_golden_wire_layout(self) -> None:
+        body = _build_trade_result_push_body_6380_golden()
+        assert len(body) == 380
+
+        data = _parse_trade_result_payload(body, server_build=6380)
+        assert data["trade_symbol"] == "XAUUSD"
+        assert data["trade_order"] == 111222333
+        # Pins the unverified 4-byte price_bottom slot decode (see schemas.py).
+        assert data["price_bottom"] == 1.5
+        assert data["comment"] == "gold6380"
+        result = data["result"]
+        assert result["wire_field_0"] == 424242
+        assert result["retcode"] == 10009
+        assert result["wire_field_2"] == 777001
+        assert result["trade_order"] == 444555666
+        assert result["price"] == 3690.5
+        assert result["bid"] == 3690.25
+        assert result["ask"] == 3691.75
+        assert result["comment"] == "done6380"
+
+    def test_build_6380_truncated_bodies(self) -> None:
+        body = _build_trade_result_push_body_6380_golden()
+        assert _parse_trade_result_payload(b"", server_build=6380) == {}
+        assert _parse_trade_result_payload(body[:239], server_build=6380) == {}
+        action_only = _parse_trade_result_payload(body[:240], server_build=6380)
+        assert action_only["comment"] == "gold6380"
+        assert "result" not in action_only
+        partial = _parse_trade_result_payload(body[:379], server_build=6380)
+        assert partial["comment"] == "gold6380"
+        assert "result" not in partial
+
+    def test_on_trade_result_event_6380_uses_build_schema(self) -> None:
+        client = MockClient()
+        client.transport.server_build = 6380
+        client._typed_trade_result_handlers = []
+        events: list = []
+
+        client.on_trade_result_event(events.append)
+        handler = client.transport.on.call_args[0][1]
+
+        body = _build_trade_result_push_body_6380()
+        result = CommandResult(command=CMD_TRADE_RESULT_PUSH, code=0, body=body)
+        handler(result)
+
+        assert len(events) == 1
+        event = events[0]
+        assert isinstance(event, TradeResultEvent)
+        assert event.retcode == 10009
+        assert event.order == 123456789
+        assert event.volume == 1000000
+        assert event.price == 3690.5
+        assert event.comment == "done123"
+
 
 # ---------------------------------------------------------------------------
 # on_trade_transaction
@@ -1136,7 +1304,6 @@ class TestCacheTickPush:
         assert 2 in client._tick_cache_by_id
         assert "EURUSD" in client._tick_cache_by_name
         assert "GBPUSD" in client._tick_cache_by_name
-
 
     def test_eviction_stops_when_access_order_is_inconsistent(self) -> None:
         client = MockClient()

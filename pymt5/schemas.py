@@ -8,6 +8,7 @@ Each schema is a list of dictionaries with these keys:
 
 from pymt5.constants import (
     PROP_BYTES,
+    PROP_F32,
     PROP_F64,
     PROP_FIXED_STRING,
     PROP_I8,
@@ -744,6 +745,54 @@ TRADE_RESULT_RESPONSE_FIELD_NAMES = [
 ]
 
 # ---------------------------------------------------------------------------
+# Trade Result Push on build 6380 (cmd 19)
+# Observed on an AMarkets demo server (build 6380, Dec 2026), 380 bytes
+# total (240 action + 140 response). The action section is the legacy
+# layout with price_bottom narrowed by 4 bytes; that region was zero in
+# every sample, so only its width is verified -- its type and the
+# price_top/price_bottom split are unverified and the value must not be
+# relied on. Unknown response fields follow the wire_field_N naming
+# used for build 6320.
+# ---------------------------------------------------------------------------
+TRADE_RESULT_PUSH_6380_SCHEMA = [
+    {**field, "propType": PROP_F32} if i == 18 else dict(field)
+    for i, field in enumerate(TRADE_RESULT_PUSH_SCHEMA)
+]
+
+# Field names are identical to the legacy layout; only field sizes differ.
+TRADE_RESULT_PUSH_6380_FIELD_NAMES = [*TRADE_RESULT_PUSH_FIELD_NAMES]
+
+TRADE_RESULT_RESPONSE_6380_SCHEMA = [
+    {"propType": PROP_U64},  # 0: wire_field_0 (zero in samples)
+    {"propType": PROP_U32},  # 1: wire_field_1 (zero in samples)
+    {"propType": PROP_U32},  # 2: retcode
+    {"propType": PROP_U64},  # 3: wire_field_2 (monotonic in samples)
+    {"propType": PROP_U64},  # 4: trade_order
+    {"propType": PROP_U64},  # 5: volume
+    {"propType": PROP_F64},  # 6: price
+    {"propType": PROP_U32},  # 7: wire_field_3 (zero in samples)
+    {"propType": PROP_F64},  # 8: bid
+    {"propType": PROP_F64},  # 9: ask
+    {"propType": PROP_FIXED_STRING, "propLength": 64},  # 10: comment
+    {"propType": PROP_U64},  # 11: wire_field_4 (zero in samples)
+]
+
+TRADE_RESULT_RESPONSE_6380_FIELD_NAMES = [
+    "wire_field_0",
+    "wire_field_1",
+    "retcode",
+    "wire_field_2",
+    "trade_order",
+    "volume",
+    "price",
+    "wire_field_3",
+    "bid",
+    "ask",
+    "comment",
+    "wire_field_4",
+]
+
+# ---------------------------------------------------------------------------
 # Corporate Links (cmd 44 response)
 # Schema Fp in JS
 # ---------------------------------------------------------------------------
@@ -1076,6 +1125,12 @@ _SCHEMA_PAIRS = [
     (SYMBOL_DETAILS_6320_SCHEMA, SYMBOL_DETAILS_6320_FIELD_NAMES, "SYMBOL_DETAILS_6320"),
     (TRADE_RESULT_PUSH_SCHEMA, TRADE_RESULT_PUSH_FIELD_NAMES, "TRADE_RESULT_PUSH"),
     (TRADE_RESULT_RESPONSE_SCHEMA, TRADE_RESULT_RESPONSE_FIELD_NAMES, "TRADE_RESULT_RESPONSE"),
+    (TRADE_RESULT_PUSH_6380_SCHEMA, TRADE_RESULT_PUSH_6380_FIELD_NAMES, "TRADE_RESULT_PUSH_6380"),
+    (
+        TRADE_RESULT_RESPONSE_6380_SCHEMA,
+        TRADE_RESULT_RESPONSE_6380_FIELD_NAMES,
+        "TRADE_RESULT_RESPONSE_6380",
+    ),
     (CORPORATE_LINK_SCHEMA, CORPORATE_LINK_FIELD_NAMES, "CORPORATE_LINK"),
     (ACCOUNT_BASE_SCHEMA, ACCOUNT_BASE_FIELD_NAMES, "ACCOUNT_BASE"),
     (ACCOUNT_WEB_MAIN_SCHEMA, ACCOUNT_WEB_MAIN_FIELD_NAMES, "ACCOUNT_WEB_MAIN"),
